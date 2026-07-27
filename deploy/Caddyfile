@@ -4,10 +4,10 @@
 
 api.wispto.top {
 	encode zstd gzip
-	reverse_proxy wisp-server:8080 {
+	reverse_proxy wisp-science-thu-server:8080 {
 		flush_interval -1
 		transport http {
-			response_header_timeout 115s
+			response_header_timeout 125s
 		}
 	}
 

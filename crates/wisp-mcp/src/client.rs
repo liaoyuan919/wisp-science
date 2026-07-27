@@ -9,7 +9,6 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -19,11 +18,6 @@ use tokio::sync::Mutex;
 /// Hard cap on a single stdio JSON-RPC exchange, matching the HTTP transport's
 /// request timeout. Without it a hung server blocks the agent turn forever.
 const STDIO_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Path to the vendored bio-tools MCP servers bundled with the app.
-pub fn bundled_bio_tools_dir() -> Option<PathBuf> {
-    wisp_paths::bio_tools_dir()
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteTool {
@@ -174,7 +168,10 @@ impl McpClient {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        wisp_tools::process::hide_console_async(&mut cmd);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x08000000);
+        }
         let mut child = cmd.spawn().map_err(|e| anyhow!("spawn MCP server: {e}"))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
@@ -480,20 +477,15 @@ impl McpClient {
             .await
     }
 
-    /// Launch a bundled bio-tools server (`<bundled>/run_server.py <pkg>`)
-    /// using `python` (typically a uv-provisioned venv interpreter). The venv
-    /// must already have the bio-tools dependencies installed. `envs` are
-    /// extra environment variables (e.g. service API keys) for the server.
+    /// Launch an explicitly located bio-tools server.
     pub async fn launch_bio_tools(
         python: &std::path::Path,
+        launcher: &std::path::Path,
         pkg: &str,
         envs: &[(String, String)],
     ) -> Result<Self> {
-        let dir =
-            bundled_bio_tools_dir().ok_or_else(|| anyhow!("bundled bio-tools dir not found"))?;
-        let run_server = dir.join("run_server.py");
         let mut cmd = tokio::process::Command::new(python);
-        cmd.arg(run_server).arg(pkg);
+        cmd.arg(launcher).arg(pkg);
         cmd.envs(envs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         Self::launch_with_command(cmd).await
     }

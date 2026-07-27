@@ -1,4 +1,4 @@
-name: Wisp Server Container
+name: Wisp Science-THU Server
 
 on:
   pull_request:
@@ -30,6 +30,45 @@ jobs:
           push: false
           cache-from: type=gha,scope=wisp-server-test
           cache-to: type=gha,mode=max,scope=wisp-server-test
+      - name: Build runtime smoke image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          load: true
+          push: false
+          tags: wisp-science-thu-server:test
+          cache-from: type=gha,scope=wisp-server-test
+      - name: Verify readiness, audited Skills, and memory guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=wisp-science-thu-smoke
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" \
+            --memory=768m --cpus=1.5 --pids-limit=256 \
+            --read-only --tmpfs /tmp:size=128m \
+            -e WISP_SERVER_API_KEY=test-service-key \
+            -e WISP_API_KEY=test-provider-key \
+            -e WISP_NCBI_EMAIL=ci@example.invalid \
+            wisp-science-thu-server:test
+          for _ in $(seq 1 45); do
+            if docker exec "$name" python3 -c \
+              "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8080/ready', timeout=3).status == 200"; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec "$name" python3 -c \
+            "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8080/ready', timeout=3).status == 200"
+          actual_skills="$(docker exec "$name" python3 -c \
+            "from pathlib import Path; print(','.join(sorted(p.name for p in Path('/app/skills').iterdir() if p.is_dir())))")"
+          test "$actual_skills" = "concept-map,evidence-counter,evidence-support,literature-review,peer-review,research-proposal"
+          memory_limit="$(docker inspect -f '{{.HostConfig.Memory}}' "$name")"
+          test "$memory_limit" = "805306368"
+          rss_bytes="$(docker exec "$name" python3 -c \
+            "import psutil; print(sum(p.memory_info().rss for p in psutil.process_iter()))")"
+          test "$rss_bytes" -lt 734003200
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -41,7 +80,7 @@ jobs:
       - name: Normalize image name
         id: image
         shell: bash
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/wisp-science-server" >> "$GITHUB_OUTPUT"
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/wisp-science-thu-server" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

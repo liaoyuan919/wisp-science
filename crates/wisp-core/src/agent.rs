@@ -4,7 +4,6 @@
 
 use crate::context::{image_content, ContextManager};
 use crate::output::{StreamSinkAdapter, ToolEnvAdapter};
-use crate::provenance;
 use crate::Output;
 use anyhow::Result;
 use std::collections::VecDeque;
@@ -14,7 +13,7 @@ use std::time::Duration;
 use wisp_llm::{
     is_retriable, Completion, Content, LlmError, Message, Part, Provider, ToolCall, ToolSchema,
 };
-use wisp_tools::{ImageData, Registry, ToolEnv};
+use wisp_tools::{ImageData, Registry};
 
 const RETRY_DELAYS: [u64; 3] = [1_000, 5_000, 10_000];
 const TRUNCATED_OUTPUT_MESSAGE: &str = "模型输出在达到 max_tokens 上限时被截断，任务可能尚未完成——请在设置中调高该模型的 max_tokens，或直接继续对话让我接着做。(output truncated at max_tokens)";
@@ -33,36 +32,12 @@ const STUCK_LOOP_MESSAGE: &str = "检测到智能体连续多次发出完全相�
 /// still reaches the user via the tool_result/stdout events emitted before the
 /// truncation. read/grep/edit results keep their own tool-level caps instead:
 /// budgeting a requested file read would break the read.
-const STREAM_OUTPUT_TOOLS: [&str; 3] = ["shell", "python", "r"];
 /// Total byte budget (head + tail) for a stream tool result in the context.
 /// ~16 KiB ≈ 4K estimated tokens. Override with WISP_TOOL_RESULT_BUDGET
 /// (bytes; 0 disables). ponytail: env knob only, per-tool budgets when needed.
-const DEFAULT_STREAM_RESULT_BUDGET: usize = 16 * 1024;
 
 /// Head/tail-truncate a stream tool's text result to the ingestion budget,
 /// with a marker telling the model what was elided and how to get it back.
-fn budget_stream_result(tool_name: &str, content: Content) -> Content {
-    if !STREAM_OUTPUT_TOOLS.contains(&tool_name) {
-        return content;
-    }
-    let Content::Text(text) = &content else {
-        return content;
-    };
-    let budget = std::env::var("WISP_TOOL_RESULT_BUDGET")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_STREAM_RESULT_BUDGET);
-    if budget == 0 || text.len() <= budget {
-        return content;
-    }
-    let half = budget / 2;
-    let marker = format!(
-        "[... ~{} bytes omitted to fit the context budget; the full output was shown to the user. Persist data you need to a file, or re-run with narrower filters (head/tail/grep). ...]",
-        text.len() - budget
-    );
-    Content::text(ContextManager::truncate_middle(text, half, half, &marker))
-}
-
 /// Mid-turn guidance queue: `(id, text)` pairs pushed by the host while a turn
 /// is running and drained into real user messages at the loop's next
 /// iteration. The id lets the queued sender detect whether the loop consumed
@@ -116,7 +91,7 @@ pub async fn agent_loop_with_images(
         None
     } else {
         let vision = vision_provider.ok_or_else(|| {
-            anyhow::anyhow!("The active model cannot read images and no vision model is configured. Mark an API model as vision-capable in Settings -> Models.")
+            anyhow::anyhow!("The text model cannot read images and no vision model is configured.")
         })?;
         Some(describe_attachments(vision, images, user_input).await?)
     };
@@ -301,41 +276,12 @@ async fn agent_loop_inner(
             anyhow::bail!(STUCK_LOOP_MESSAGE);
         }
 
-        let mut completed = false;
         for tc in &comp.tool_calls {
             let name = tc.function.name.clone();
             let args = tc.args_value();
-            let producing = provenance::is_producing(&name);
-            let root = producing.then(|| env.project_root().to_path_buf());
-            let before = if let Some(root) = root.clone() {
-                tokio::task::spawn_blocking(move || provenance::snapshot(&root))
-                    .await
-                    .unwrap_or_default()
-            } else {
-                Default::default()
-            };
             let t0 = std::time::Instant::now();
             let result = tools.run(&name, &args, &env).await;
             let duration_ms = t0.elapsed().as_millis() as u64;
-            if let Some(root) = &root {
-                let root2 = root.clone();
-                let after = tokio::task::spawn_blocking(move || provenance::snapshot(&root2))
-                    .await
-                    .unwrap_or_default();
-                let source = provenance::source_of(&name, &args);
-                let (written, read) = provenance::diff(&before, &after, root, &source);
-                if !written.is_empty() {
-                    output.provenance(&provenance::ProvenanceRecord {
-                        tool: name.clone(),
-                        language: provenance::language_of(&name),
-                        source,
-                        output: result.content.clone(),
-                        success: result.success,
-                        files_written: written,
-                        files_read: read,
-                    });
-                }
-            }
             let (content, tool_text, ok) = if let Some(img) = &result.image {
                 match vision_provider {
                     Some(vision) => match describe_image(vision, img, &name, &args).await {
@@ -346,7 +292,8 @@ async fn agent_loop_inner(
                         }
                     },
                     None => {
-                        let text = "view_image error: no vision model is configured. Mark an API model as vision-capable in Settings -> Models and set it for image analysis.".to_string();
+                        let text =
+                            "image analysis error: no vision model is configured.".to_string();
                         (Content::text(text.clone()), text, false)
                     }
                 }
@@ -358,17 +305,10 @@ async fn agent_loop_inner(
                 )
             };
             output.tool_result(&name, ok, &tool_text, duration_ms);
-            ctx.append_tool(&tc.id, &name, budget_stream_result(&name, content));
+            ctx.append_tool(&tc.id, &name, content);
             if let Some(m) = ctx.messages.last() {
                 output.on_message(m);
             }
-            if name == "attempt_completion" {
-                completed = true;
-                break;
-            }
-        }
-        if completed {
-            break;
         }
         if iteration_limit_reached(iteration, max_iter) {
             break;
@@ -603,7 +543,7 @@ mod tests {
         let primary = RecordingProvider::new("vision-primary", "done");
         let fallback = RecordingProvider::new("fallback", "observation");
         let mut ctx = ContextManager::new(100_000);
-        let tools = Registry::builtins();
+        let tools = Registry::empty();
 
         agent_loop_with_images(
             &mut ctx,
@@ -638,7 +578,7 @@ mod tests {
         let primary = RecordingProvider::new("text-primary", "done");
         let fallback = RecordingProvider::new("vision-fallback", "a labeled scatter plot");
         let mut ctx = ContextManager::new(100_000);
-        let tools = Registry::builtins();
+        let tools = Registry::empty();
 
         agent_loop_with_images(
             &mut ctx,
@@ -674,7 +614,7 @@ mod tests {
     async fn image_send_fails_before_start_without_any_visual_model() {
         let primary = RecordingProvider::new("text-primary", "done");
         let mut ctx = ContextManager::new(100_000);
-        let tools = Registry::builtins();
+        let tools = Registry::empty();
 
         let error = agent_loop_with_images(
             &mut ctx,
@@ -740,7 +680,7 @@ mod tests {
                 ..Completion::default()
             },
         };
-        let mut tools = Registry::builtins();
+        let mut tools = Registry::empty();
         tools.add(Box::new(SpyTool));
         let mut ctx = ContextManager::new(100_000);
         let root = std::env::temp_dir().join(format!(
@@ -793,92 +733,9 @@ mod tests {
         }
     }
 
-    /// A fake interpreter tool: huge output with distinctive head and tail.
-    struct NoisyTool {
-        name: &'static str,
-    }
-
-    #[async_trait]
-    impl Tool for NoisyTool {
-        fn name(&self) -> &str {
-            self.name
-        }
-        fn schema(&self) -> ToolSchema {
-            ToolSchema::new(self.name, "noisy", serde_json::json!({"type": "object"}))
-        }
-        async fn run(&self, _args: &serde_json::Value, _env: &dyn ToolEnv) -> ToolResult {
-            ToolResult::ok(format!("HEAD-MARK {} TAIL-MARK", "x".repeat(40_000)))
-        }
-    }
-
     // Stream-tool (shell/python/r) results are budgeted when INGESTED into the
     // context — written once, never rewritten — while other tools' results are
     // stored verbatim. The elision marker tells the model how to recover.
-    #[tokio::test]
-    async fn stream_tool_results_are_budgeted_at_ingestion_others_untouched() {
-        let call = |id: &str, name: &str| ToolCall {
-            id: id.into(),
-            kind: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: "{}".into(),
-            },
-        };
-        let provider = FixedProvider {
-            completion: Completion {
-                tool_calls: vec![call("c1", "python"), call("c2", "noisy_other")],
-                finish_reason: Some("tool_calls".into()),
-                ..Completion::default()
-            },
-        };
-        let mut tools = Registry::builtins();
-        tools.add(Box::new(NoisyTool { name: "python" }));
-        tools.add(Box::new(NoisyTool {
-            name: "noisy_other",
-        }));
-        let mut ctx = ContextManager::new(10_000_000);
-        let root = std::env::temp_dir().join(format!(
-            "wisp-core-ingest-budget-test-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-
-        agent_loop(
-            &mut ctx,
-            &provider,
-            None,
-            &tools,
-            &root,
-            &NullOutput,
-            "run both",
-            1,
-            None,
-        )
-        .await
-        .unwrap();
-
-        let by_name = |n: &str| {
-            ctx.messages
-                .iter()
-                .find(|m| m.tool_name.as_deref() == Some(n))
-                .unwrap()
-                .content
-                .as_text()
-        };
-        let py = by_name("python");
-        assert!(
-            py.len() < 20_000,
-            "stream result budgeted, got {}",
-            py.len()
-        );
-        assert!(py.starts_with("HEAD-MARK"), "head kept");
-        assert!(py.ends_with("TAIL-MARK"), "tail kept");
-        assert!(py.contains("bytes omitted"), "elision marker present");
-        let other = by_name("noisy_other");
-        assert!(other.len() > 40_000, "non-stream result stored verbatim");
-        std::fs::remove_dir_all(root).ok();
-    }
-
     #[tokio::test]
     async fn identical_successful_tool_call_repeated_breaks_the_loop() {
         // Provider that returns the SAME successful tool call forever. With
@@ -899,7 +756,7 @@ mod tests {
                 ..Completion::default()
             },
         };
-        let mut tools = Registry::builtins();
+        let mut tools = Registry::empty();
         tools.add(Box::new(OkTool));
         let mut ctx = ContextManager::new(100_000);
         let root =
@@ -994,7 +851,7 @@ mod tests {
             ],
             next: Mutex::new(0),
         };
-        let mut tools = Registry::builtins();
+        let mut tools = Registry::empty();
         tools.add(Box::new(OkTool));
         let mut ctx = ContextManager::new(100_000);
         let root =
