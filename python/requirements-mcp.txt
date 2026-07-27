@@ -1,4 +1,4 @@
-# Core deps for kernel_worker.py and the bundled mcp_bio MCP server.
+# Runtime dependencies for the bundled read-only mcp_bio server.
 mcp>=1.2
 anyio>=4.0
 requests>=2.31

@@ -1,17 +1,12 @@
 [package]
 name = "wisp-skills"
-description = "SKILL.md discovery + frontmatter parsing, and the `use_skill` tool."
+description = "Audited public SKILL.md discovery and read-only Skill tools."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-tokio = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = "0.1"
-tracing = { workspace = true }
-walkdir = { workspace = true }
 wisp-llm = { workspace = true }
 wisp-tools = { workspace = true }
-wisp-paths = { workspace = true }

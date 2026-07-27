@@ -3,10 +3,9 @@
 
 Usage: python run_server.py <package>   e.g. python run_server.py mcp_pubmed
 
-Registered in core/src/mcp/bundledRegistry.ts as
-  command: "python", args: ["${MCP_SERVERS_DIR}/bio-tools/run_server.py", "<pkg>"]
-MCPPool resolves `python` to the shared operon-mcp conda env and substitutes
-the staged-assets path; deps come from the registry entry's installPip pins.
+Wisp Science-THU launches only the `mcp_bio` aggregate package from an explicit
+resource directory. The child process receives a minimal environment and never
+receives service/model credentials.
 
 All packages (servers + the fleet retrieval packages they import) live flat
 under lib/ next to this file — no pip install of the vendored code itself.

@@ -1,6 +1,6 @@
 [package]
 name = "wisp-mcp"
-description = "Minimal stdio JSON-RPC MCP client; launches vendored bio-tools servers via uv."
+description = "Minimal stdio JSON-RPC MCP client for the vendored read-only bio-tools server."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,10 +9,6 @@ license.workspace = true
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-async-trait = "0.1"
 anyhow = { workspace = true }
 tracing = { workspace = true }
-wisp-llm = { workspace = true }
-wisp-tools = { workspace = true }
-wisp-paths = { workspace = true }
 reqwest = { workspace = true }

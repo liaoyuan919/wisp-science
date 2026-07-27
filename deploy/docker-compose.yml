@@ -1,5 +1,5 @@
 services:
-  wisp-server:
+  wisp-science-thu-server:
     image: ${WISP_IMAGE}
     restart: unless-stopped
     env_file:
@@ -19,7 +19,7 @@ services:
         - CMD
         - python3
         - -c
-        - "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).read() == b'ok'"
+        - "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8080/ready', timeout=3).status == 200"
       interval: 30s
       timeout: 5s
       start_period: 30s
@@ -36,7 +36,7 @@ services:
     environment:
       ACME_EMAIL: ${ACME_EMAIL}
     depends_on:
-      wisp-server:
+      wisp-science-thu-server:
         condition: service_healthy
     ports:
       - "80:80"

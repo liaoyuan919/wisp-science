@@ -1,6 +1,6 @@
 [package]
 name = "wisp-server"
-description = "OpenAI-compatible, read-only Wisp Science agent service."
+description = "OpenAI-compatible, read-only Wisp Science-THU agent service."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,17 +14,19 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
 futures-util = { workspace = true }
-ring = { workspace = true }
+base64 = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 wisp-core = { workspace = true }
 wisp-llm = { workspace = true }
 wisp-mcp = { workspace = true }
-wisp-paths = { workspace = true }
+wisp-skills = { workspace = true }
 wisp-tools = { workspace = true }
 
 [dev-dependencies]

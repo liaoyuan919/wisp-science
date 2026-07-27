@@ -2,21 +2,7 @@
 //! round-trips tools/list + tools/call. Run with:
 //!   cargo run -p wisp-mcp --example smoke
 
-use std::sync::Arc;
-use wisp_mcp::{McpClient, McpTool};
-use wisp_tools::{Tool, ToolEnv, ToolEvent, ToolResult};
-
-struct NullEnv;
-#[async_trait::async_trait]
-impl ToolEnv for NullEnv {
-    fn project_root(&self) -> &std::path::Path {
-        std::path::Path::new(".")
-    }
-    async fn confirm(&self, _m: &str) -> bool {
-        true
-    }
-    async fn emit(&self, _e: ToolEvent) {}
-}
+use wisp_mcp::McpClient;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -31,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
         "python".into(),
         mock.to_string_lossy().to_string(),
     ];
-    let client = Arc::new(McpClient::launch("uv", &args).await?);
+    let client = McpClient::launch("uv", &args).await?;
 
     let tools = client.tools_list().await?;
     println!("tools/list -> {} tool(s):", tools.len());
@@ -39,17 +25,15 @@ async fn main() -> anyhow::Result<()> {
         println!("  - {} : {}", t.name, t.description);
     }
 
-    let env = NullEnv;
-    let echo = McpTool::new(tools[0].clone(), client.clone());
     let args = serde_json::json!({ "text": "hello mcp" });
-    let res = echo.run(&args, &env).await;
+    let res = client.tool_call_rich(&tools[0].name, &args).await?;
+    let content = res.text_content();
     println!(
         "tools/call echo -> success={} content={}",
-        res.success, res.content
+        !res.is_error, content
     );
-    assert!(res.success);
-    assert_eq!(res.content, "echo: hello mcp");
-    let _ = ToolResult::ok(""); // touch ToolResult import
+    assert!(!res.is_error);
+    assert_eq!(content, "echo: hello mcp");
     println!("wisp-mcp smoke OK");
     Ok(())
 }
