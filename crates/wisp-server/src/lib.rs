@@ -800,6 +800,9 @@ async fn streaming_response(
         state.inner.max_tool_calls,
     ));
     let _ = tx.send(StreamEvent::Role);
+    // Qingxiaoda expects a deterministic reasoning slot even when the
+    // upstream model does not emit reasoning tokens.
+    let _ = tx.send(StreamEvent::Reasoning(String::new()));
     let task_state = state.clone();
     tokio::spawn(async move {
         let _permit = permit;
@@ -1789,7 +1792,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streaming_protocol_has_role_content_stop_usage_and_done() {
+    async fn streaming_protocol_has_role_reasoning_content_stop_usage_and_done() {
         let response = app(test_state(2, 4), DEFAULT_MAX_BODY_BYTES)
             .oneshot(request(json!({
                 "stream": true,
@@ -1808,11 +1811,16 @@ mod tests {
         )
         .unwrap();
         assert!(text.contains("\"role\":\"assistant\""));
+        assert!(text.contains("\"reasoning\":\"\""));
         assert!(text.contains("\"reasoning\":\"检索\""));
         assert!(text.contains("\"content\":\"你好，世界\""));
         assert!(text.contains("\"finish_reason\":\"stop\""));
         assert!(text.contains("\"usage\""));
         assert!(text.contains("[DONE]"));
+        let role = text.find("\"role\":\"assistant\"").unwrap();
+        let reasoning = text.find("\"reasoning\":\"\"").unwrap();
+        let content = text.find("\"content\":").unwrap();
+        assert!(role < reasoning && reasoning < content);
     }
 
     #[tokio::test]
