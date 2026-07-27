@@ -737,9 +737,12 @@ async fn non_streaming_response(
         run_request(&state, &request, output.clone()),
     )
     .await;
-    let snapshot = output.snapshot();
+    let mut snapshot = output.snapshot();
     let (response, finish_reason) = match result {
         Ok(Ok(())) => {
+            if let Some(addendum) = snapshot.citation_gate_addendum() {
+                snapshot.text.push_str(&addendum);
+            }
             state.inner.quota.record(snapshot.usage);
             (
                 completion_response(&state.inner.public_model, &snapshot, "stop"),
@@ -814,9 +817,13 @@ async fn streaming_response(
             run_request(&task_state, &request, output.clone()),
         )
         .await;
-        let snapshot = output.snapshot();
+        let mut snapshot = output.snapshot();
         let finish_reason = match result {
             Ok(Ok(())) => {
+                if let Some(addendum) = snapshot.citation_gate_addendum() {
+                    let _ = tx.send(StreamEvent::Text(addendum.clone()));
+                    snapshot.text.push_str(&addendum);
+                }
                 task_state.inner.quota.record(snapshot.usage);
                 let _ = tx.send(StreamEvent::Stop(snapshot.usage, "stop"));
                 "stop"
@@ -1194,6 +1201,34 @@ struct CollectedOutput {
     usage: TokenUsage,
     skills: BTreeSet<String>,
     database_tools: BTreeSet<String>,
+    database_identifiers: BTreeSet<String>,
+}
+
+impl CollectedOutput {
+    fn citation_gate_addendum(&self) -> Option<String> {
+        if self.database_tools.is_empty()
+            || self
+                .database_identifiers
+                .iter()
+                .any(|identifier| self.text.contains(identifier_value(identifier)))
+        {
+            return None;
+        }
+        if self.database_identifiers.is_empty() {
+            return Some(
+                "\n\n> 本次数据库调用未返回可引用的稳定标识符；以上综合结论缺少可核查来源，请缩小范围后重试。"
+                    .to_string(),
+            );
+        }
+        let sources = self
+            .database_identifiers
+            .iter()
+            .take(8)
+            .map(|identifier| format!("- {identifier}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(format!("\n\n### 数据库返回的稳定标识符\n{sources}"))
+    }
 }
 
 struct RequestOutput {
@@ -1227,6 +1262,7 @@ impl RequestOutput {
             usage: collected.usage,
             skills: collected.skills.clone(),
             database_tools: collected.database_tools.clone(),
+            database_identifiers: collected.database_identifiers.clone(),
         }
     }
 }
@@ -1270,6 +1306,18 @@ impl Output for RequestOutput {
             collected.usage.completion_tokens.saturating_add(output);
     }
 
+    fn tool_result(&self, name: &str, ok: bool, content: &str, _duration_ms: u64) {
+        if name != "use_mcp_tool" || !ok {
+            return;
+        }
+        let identifiers = stable_identifiers_from_tool_result(content);
+        self.collected
+            .lock()
+            .expect("output mutex poisoned")
+            .database_identifiers
+            .extend(identifiers);
+    }
+
     fn approval_mode(&self, tool: &str) -> Approval {
         if matches!(tool, "search_skills" | "use_skill" | "search_mcp_tools") {
             return Approval::Allow;
@@ -1295,6 +1343,77 @@ impl Output for RequestOutput {
                 _ => {}
             }
         }
+    }
+}
+
+fn identifier_value(identifier: &str) -> &str {
+    identifier
+        .split_once(": ")
+        .map_or(identifier, |(_, value)| value)
+}
+
+fn stable_identifiers_from_tool_result(content: &str) -> BTreeSet<String> {
+    let Ok(value) = serde_json::from_str::<Value>(content) else {
+        return BTreeSet::new();
+    };
+    let mut identifiers = BTreeSet::new();
+    collect_stable_identifiers(&value, &mut identifiers);
+    identifiers
+}
+
+fn collect_stable_identifiers(value: &Value, identifiers: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(object) => {
+            for (key, value) in object {
+                let normalized = key.to_ascii_lowercase().replace(['_', '-'], "");
+                let label = match normalized.as_str() {
+                    "pmid" | "pmids" => Some("PMID"),
+                    "pmcid" | "pmcids" => Some("PMCID"),
+                    "doi" | "dois" => Some("DOI"),
+                    "url" | "urls" | "recordurl" | "recordurls" => Some("URL"),
+                    _ => None,
+                };
+                if let Some(label) = label {
+                    collect_identifier_scalars(value, label, identifiers);
+                } else {
+                    collect_stable_identifiers(value, identifiers);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_stable_identifiers(item, identifiers);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_identifier_scalars(value: &Value, label: &str, identifiers: &mut BTreeSet<String>) {
+    match value {
+        Value::String(value) => {
+            let value = value.trim();
+            if !value.is_empty()
+                && value.len() <= 512
+                && (label != "URL" || value.starts_with("https://"))
+            {
+                identifiers.insert(format!("{label}: {value}"));
+            }
+        }
+        Value::Number(value) if matches!(label, "PMID" | "PMCID") => {
+            identifiers.insert(format!("{label}: {value}"));
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_identifier_scalars(item, label, identifiers);
+            }
+        }
+        Value::Object(object) => {
+            for value in object.values() {
+                collect_identifier_scalars(value, label, identifiers);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1636,6 +1755,38 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("perform a citation gate"));
         assert!(SYSTEM_PROMPT.contains("at least two distinct literature databases"));
         assert!(SYSTEM_PROMPT.contains("exact DOI, PMID, PMCID"));
+    }
+
+    #[test]
+    fn citation_gate_extracts_only_returned_stable_identifiers() {
+        let identifiers = stable_identifiers_from_tool_result(
+            r#"{"pmids":["12345678"],"records":[{"doi":"10.1000/example","url":"https://example.org/record/1"}],"other_url":"http://unsafe.example"}"#,
+        );
+        assert!(identifiers.contains("PMID: 12345678"));
+        assert!(identifiers.contains("DOI: 10.1000/example"));
+        assert!(identifiers.contains("URL: https://example.org/record/1"));
+        assert_eq!(identifiers.len(), 3);
+
+        let output = RequestOutput::new("citation-test".into(), None, 1);
+        output.tool_result("use_mcp_tool", true, r#"{"pmid":"12345678"}"#, 1);
+        output.tool_event(&ToolEvent::Invocation {
+            category: "mcp",
+            name: "mock_pubmed".into(),
+        });
+        let snapshot = output.snapshot();
+        let addendum = snapshot.citation_gate_addendum().unwrap();
+        assert!(addendum.contains("PMID: 12345678"));
+    }
+
+    #[test]
+    fn citation_gate_does_not_duplicate_an_identifier_already_in_the_answer() {
+        let mut snapshot = CollectedOutput::default();
+        snapshot.text = "Evidence (PMID: 12345678).".into();
+        snapshot.database_tools.insert("mock_pubmed".into());
+        snapshot
+            .database_identifiers
+            .insert("PMID: 12345678".into());
+        assert!(snapshot.citation_gate_addendum().is_none());
     }
 
     struct FakeFactory {
