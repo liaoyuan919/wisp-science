@@ -159,6 +159,9 @@ mod tests {
         let index = SkillIndex::load_public(&root).unwrap();
         let rendered = render_skill(index.get("literature-review").unwrap());
         assert!(rendered.contains("search_mcp_tools, use_mcp_tool"));
+        assert!(rendered.contains("引用门禁"));
+        assert!(rendered.contains("至少两个不同文献数据库"));
+        assert!(rendered.contains("PMID"));
         assert!(!rendered.contains("shell"));
     }
 
