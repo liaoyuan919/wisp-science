@@ -2,7 +2,7 @@
 name: literature-review
 description: 多数据库文献检索、主题归纳、证据分级与研究空白识别
 public: true
-version: 1
+version: 2
 tags: [文献综述, literature, review, evidence, research-gap]
 allowed_tools: [search_mcp_tools, use_mcp_tool]
 ---
@@ -29,3 +29,9 @@ allowed_tools: [search_mcp_tools, use_mcp_tool]
 ## 输出
 
 直接返回 Markdown：范围与方法、主题发现、证据强度、争议与边界、研究空白、来源清单。不得生成或写入文件。
+
+输出前执行引用门禁：
+
+1. 确认已从至少两个不同文献数据库成功取回论文记录；若没有，必须点明实际检索的数据库和覆盖限制，不得称为多数据库综述。
+2. 确认正文至少包含一个从本次工具结果逐字复制的 DOI、PMID、PMCID、数据库记录 URL 或其他稳定标识符，并放在其支持的结论附近；来源清单也要保留这些标识符。
+3. 若工具结果没有任何可引用标识符，明确写“本次检索未返回可引用的稳定标识符”，只报告检索限制，不输出基于数据库的实质性综合结论。
