@@ -3,7 +3,7 @@
 //! retuned for streaming + the shared `Output` sink.
 
 use crate::context::{image_content, ContextManager};
-use crate::output::{StreamSinkAdapter, ToolEnvAdapter};
+use crate::output::ToolEnvAdapter;
 use crate::Output;
 use anyhow::Result;
 use std::collections::VecDeque;
@@ -11,7 +11,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use wisp_llm::{
-    is_retriable, Completion, Content, LlmError, Message, Part, Provider, ToolCall, ToolSchema,
+    is_retriable, Completion, Content, LlmError, Message, NullSink, Part, Provider, ToolCall,
+    ToolSchema,
 };
 use wisp_tools::{ImageData, Registry};
 
@@ -25,7 +26,7 @@ const STUCK_REPEAT_LIMIT: usize = 5;
 /// STUCK_REPEAT_LIMIT recurrences even when the model interleaves a couple of
 /// other calls between each repeat.
 const STUCK_WINDOW: usize = 16;
-const STUCK_LOOP_MESSAGE: &str = "检测到智能体连续多次发出完全相同的工具调用且没有进展，已中断以避免空转烧 token——通常是模型退化，建议换用更强的模型或换一种问法。(aborted: agent repeated an identical tool call with no progress)";
+const FINALIZE_INSTRUCTION: &str = "Evidence collection is over. Do not call or describe tools. Write the final answer now using only successful results already present in the conversation. Omit planning narration and internal errors. State the databases actually checked, important limitations, and stable identifiers next to supported claims. Never claim an unavailable source was checked.";
 /// Interpreter/shell output is an unbounded print stream, not content the model
 /// asked to read — budget it at ingestion: the context message is written once
 /// and never rewritten (provider prefix caches stay valid), while the full text
@@ -219,10 +220,11 @@ async fn agent_loop_inner(
         }
         iteration += 1;
         let messages = ctx.prepare_for_api(output);
-        let mut sink = match cancel {
-            Some(c) => StreamSinkAdapter::with_cancel(output, c),
-            None => StreamSinkAdapter::new(output),
-        };
+        // A tool-planning round is private. Providers sometimes put narration
+        // such as "let me search" in `content` beside `tool_calls`; streaming
+        // it immediately leaks scratch work and cannot be retracted. Buffer the
+        // round, then publish only a terminal answer with no tool calls.
+        let mut sink = NullSink;
         let comp = match stream_with_retry(provider, &messages, &tools.schemas(), &mut sink, cancel)
             .await
         {
@@ -238,10 +240,19 @@ async fn agent_loop_inner(
             anyhow::bail!(TRUNCATED_OUTPUT_MESSAGE);
         }
 
+        // Keep the structured tool calls in context, but discard any prose the
+        // model emitted beside them. That prose is scratch narration, not
+        // evidence, and feeding it back encourages repetition while consuming
+        // the context budget.
+        let (assistant_content, assistant_reasoning) = if comp.tool_calls.is_empty() {
+            (comp.content.clone(), comp.reasoning.clone())
+        } else {
+            (String::new(), None)
+        };
         ctx.append_assistant(
-            comp.content.clone(),
+            assistant_content,
             comp.tool_calls.clone(),
-            comp.reasoning.clone(),
+            assistant_reasoning,
         );
         if let Some(m) = ctx.messages.last() {
             output.on_message(m);
@@ -257,6 +268,7 @@ async fn agent_loop_inner(
         );
 
         if comp.tool_calls.is_empty() {
+            emit_final_completion(output, &comp);
             break;
         }
 
@@ -273,7 +285,8 @@ async fn agent_loop_inner(
             recent_sigs.pop_front();
         }
         if repeats >= STUCK_REPEAT_LIMIT {
-            anyhow::bail!(STUCK_LOOP_MESSAGE);
+            finalize_without_tools(ctx, provider, output, iteration, cancel).await?;
+            break;
         }
 
         for tc in &comp.tool_calls {
@@ -305,18 +318,74 @@ async fn agent_loop_inner(
                 )
             };
             output.tool_result(&name, ok, &tool_text, duration_ms);
+            let content = if !ok && output.should_finalize() {
+                Content::text(
+                    "[Evidence collection stopped by a server-owned budget. Do not retry this tool; synthesize only from successful results already returned.]",
+                )
+            } else {
+                content
+            };
             ctx.append_tool(&tc.id, &name, content);
             if let Some(m) = ctx.messages.last() {
                 output.on_message(m);
             }
         }
-        if iteration_limit_reached(iteration, max_iter) {
+        if output.should_finalize() || iteration_limit_reached(iteration, max_iter) {
+            finalize_without_tools(ctx, provider, output, iteration + 1, cancel).await?;
             break;
         }
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             anyhow::bail!("stopped by user");
         }
     }
+    Ok(())
+}
+
+fn emit_final_completion(output: &dyn Output, completion: &Completion) {
+    if !completion.content.is_empty() {
+        output.assistant_text(&completion.content);
+    }
+}
+
+async fn finalize_without_tools(
+    ctx: &mut ContextManager,
+    provider: &dyn Provider,
+    output: &dyn Output,
+    round: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    ctx.inject_user(FINALIZE_INSTRUCTION);
+    let messages = ctx.prepare_for_api(output).into_owned();
+    ctx.clear_runtime_injections();
+    let mut sink = NullSink;
+    let completion = match stream_with_retry(provider, &messages, &[], &mut sink, cancel).await {
+        Err(LlmError::Incomplete) => anyhow::bail!(STREAM_CUT_MESSAGE),
+        result => result?,
+    };
+    if is_truncated(completion.finish_reason.as_deref()) {
+        anyhow::bail!(TRUNCATED_OUTPUT_MESSAGE);
+    }
+    if !completion.tool_calls.is_empty() || completion.content.trim().is_empty() {
+        anyhow::bail!("forced finalization did not produce a final answer");
+    }
+    ctx.append_assistant(
+        completion.content.clone(),
+        vec![],
+        completion.reasoning.clone(),
+    );
+    if let Some(message) = ctx.messages.last() {
+        output.on_message(message);
+    }
+    output.usage(
+        round,
+        completion.usage.input_tokens,
+        completion.usage.output_tokens,
+        completion.usage.reasoning_tokens,
+        completion.usage.cached_input_tokens,
+        ctx.total_tokens(),
+        ctx.max_context,
+    );
+    emit_final_completion(output, &completion);
     Ok(())
 }
 
@@ -375,7 +444,7 @@ async fn stream_with_retry(
     provider: &dyn Provider,
     messages: &[Message],
     schemas: &[ToolSchema],
-    sink: &mut StreamSinkAdapter<'_>,
+    sink: &mut dyn wisp_llm::StreamSink,
     cancel: Option<&AtomicBool>,
 ) -> Result<Completion, LlmError> {
     let mut last = None;
@@ -418,10 +487,21 @@ mod tests {
     use super::*;
     use crate::output::NullOutput;
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use wisp_llm::{FunctionCall, ToolCall};
     use wisp_tools::{Registry, Tool, ToolEnv, ToolResult};
+
+    #[derive(Default)]
+    struct CapturingOutput {
+        text: Mutex<String>,
+    }
+
+    impl Output for CapturingOutput {
+        fn assistant_text(&self, delta: &str) {
+            self.text.lock().unwrap().push_str(delta);
+        }
+    }
 
     #[test]
     fn truncation_detected_across_providers() {
@@ -733,11 +813,172 @@ mod tests {
         }
     }
 
+    struct PlanThenAnswerProvider {
+        round: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Provider for PlanThenAnswerProvider {
+        fn name(&self) -> &str {
+            "plan-then-answer"
+        }
+
+        fn model(&self) -> &str {
+            "plan-then-answer"
+        }
+
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+        ) -> wisp_llm::Result<Completion> {
+            unreachable!()
+        }
+
+        async fn stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+            sink: &mut dyn wisp_llm::StreamSink,
+        ) -> wisp_llm::Result<Completion> {
+            let round = self.round.fetch_add(1, Ordering::SeqCst);
+            if round == 0 {
+                sink.on_text("让我先搜索数据库。");
+                return Ok(Completion {
+                    content: "让我先搜索数据库。".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "call-1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "ok_tool".into(),
+                            arguments: "{}".into(),
+                        },
+                    }],
+                    finish_reason: Some("tool_calls".into()),
+                    ..Completion::default()
+                });
+            }
+            sink.on_text("最终答案。");
+            Ok(Completion {
+                content: "最终答案。".into(),
+                finish_reason: Some("stop".into()),
+                ..Completion::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_round_narration_is_not_user_visible() {
+        let provider = PlanThenAnswerProvider {
+            round: AtomicUsize::new(0),
+        };
+        let mut tools = Registry::empty();
+        tools.add(Box::new(OkTool));
+        let output = CapturingOutput::default();
+        let mut ctx = ContextManager::new(100_000);
+        agent_loop(
+            &mut ctx,
+            &provider,
+            None,
+            &tools,
+            Path::new("."),
+            &output,
+            "research",
+            4,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(&*output.text.lock().unwrap(), "最终答案。");
+    }
+
+    struct ToolThenForcedAnswerProvider {
+        round: AtomicUsize,
+        final_tools_empty: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Provider for ToolThenForcedAnswerProvider {
+        fn name(&self) -> &str {
+            "forced-answer"
+        }
+
+        fn model(&self) -> &str {
+            "forced-answer"
+        }
+
+        async fn complete(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSchema],
+        ) -> wisp_llm::Result<Completion> {
+            unreachable!()
+        }
+
+        async fn stream(
+            &self,
+            _messages: &[Message],
+            tools: &[ToolSchema],
+            _sink: &mut dyn wisp_llm::StreamSink,
+        ) -> wisp_llm::Result<Completion> {
+            let round = self.round.fetch_add(1, Ordering::SeqCst);
+            if round == 0 {
+                return Ok(Completion {
+                    content: "继续检索".into(),
+                    tool_calls: vec![ToolCall {
+                        id: "call-1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "ok_tool".into(),
+                            arguments: "{}".into(),
+                        },
+                    }],
+                    finish_reason: Some("tool_calls".into()),
+                    ..Completion::default()
+                });
+            }
+            self.final_tools_empty
+                .store(tools.is_empty(), Ordering::SeqCst);
+            Ok(Completion {
+                content: "基于已有证据的最终总结。".into(),
+                finish_reason: Some("stop".into()),
+                ..Completion::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn iteration_limit_reserves_a_tool_free_finalization_round() {
+        let provider = ToolThenForcedAnswerProvider {
+            round: AtomicUsize::new(0),
+            final_tools_empty: AtomicBool::new(false),
+        };
+        let mut tools = Registry::empty();
+        tools.add(Box::new(OkTool));
+        let output = CapturingOutput::default();
+        let mut ctx = ContextManager::new(100_000);
+        agent_loop(
+            &mut ctx,
+            &provider,
+            None,
+            &tools,
+            Path::new("."),
+            &output,
+            "research",
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(provider.final_tools_empty.load(Ordering::SeqCst));
+        assert_eq!(&*output.text.lock().unwrap(), "基于已有证据的最终总结。");
+    }
+
     // Stream-tool (shell/python/r) results are budgeted when INGESTED into the
     // context — written once, never rewritten — while other tools' results are
     // stored verbatim. The elision marker tells the model how to recover.
     #[tokio::test]
-    async fn identical_successful_tool_call_repeated_breaks_the_loop() {
+    async fn identical_successful_tool_call_repeated_forces_finalization() {
         // Provider that returns the SAME successful tool call forever. With
         // max_iter=0 the iteration cap is disabled, so only the stuck-loop guard
         // can stop it. Uses a side-effect-free tool (not SpyTool) to avoid the
@@ -777,10 +1018,9 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(
-            err.to_string().contains("identical tool call"),
-            "unexpected error: {err}"
-        );
+        assert!(err
+            .to_string()
+            .contains("forced finalization did not produce a final answer"));
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -841,7 +1081,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interspersed_tool_call_loop_breaks_the_loop() {
+    async fn interspersed_tool_call_loop_forces_finalization() {
         // A/B/A/B/… — never two identical in a row, so the old consecutive guard
         // never fired. The windowed guard counts A's recurrences and bails.
         let provider = AlternatingProvider {
@@ -872,10 +1112,9 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert!(
-            err.to_string().contains("identical tool call"),
-            "unexpected error: {err}"
-        );
+        assert!(err
+            .to_string()
+            .contains("forced finalization did not produce a final answer"));
         std::fs::remove_dir_all(root).ok();
     }
 }

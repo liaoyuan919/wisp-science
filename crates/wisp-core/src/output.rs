@@ -22,6 +22,11 @@ pub trait Output: Send + Sync {
     fn approval_mode(&self, _tool: &str) -> wisp_tools::Approval {
         wisp_tools::Approval::Allow
     }
+    /// The host can end evidence collection before the generic iteration cap.
+    /// The public server uses this for explicit, server-owned tool budgets.
+    fn should_finalize(&self) -> bool {
+        false
+    }
     fn on_message(&self, _message: &wisp_llm::Message) {}
     fn tool_event(&self, _event: &wisp_tools::ToolEvent) {}
 }

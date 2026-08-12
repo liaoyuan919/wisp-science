@@ -72,12 +72,19 @@ impl Registry {
                     "deferred MCP tool '{tool_name}' not found; call '{SEARCH_MCP_TOOLS}' first"
                 ));
             };
+            if env.approval_mode(tool.name()).await == Approval::Deny {
+                return ToolResult::fail(
+                    "database-call budget exhausted; stop retrieval and summarize successful results",
+                );
+            }
             env.emit(ToolEvent::Invocation {
                 category: "mcp",
                 name: tool_name.to_string(),
             })
             .await;
-            return run_registered_tool(tool.as_ref(), tool_input, env).await;
+            let result = tool.run(tool_input, env).await;
+            env.emit(ToolEvent::Result { ok: result.success }).await;
+            return result;
         }
         let Some(tool) = self.get(name) else {
             return ToolResult::fail(format!("unknown tool '{name}'"));
